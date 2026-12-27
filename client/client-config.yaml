@@ -1,0 +1,20 @@
+server: "[your-domain]:443"
+auth: "[your-password]"
+
+tls:
+  sni: "[your-domain]"
+  insecure: false
+
+bandwidth:
+  up: 50 mbps
+  down: 50 mbps
+
+quic:
+  keepAlivePeriod: 15s
+  maxIdleTimeout: 60s
+
+socks5:
+  listen: 127.0.0.1:10808
+
+http:
+  listen: 127.0.0.1:10809

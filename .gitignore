@@ -1,0 +1,8 @@
+.env
+.env.local
+server/.env
+client/*-local.yaml
+*.pem
+*.key
+__pycache__/
+*.pyc
