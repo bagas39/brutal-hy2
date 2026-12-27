@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CLIENT_DIR = Path(__file__).resolve().parent
 if str(CLIENT_DIR) not in sys.path:
@@ -191,6 +192,82 @@ class TestHelpers(unittest.TestCase):
             cli.parse_loss_list("60")
         with self.assertRaises(ValueError):
             cli.parse_loss_list("-1")
+
+    def test_build_netem_cmds_egress_and_both(self):
+        self.assertEqual(cli.build_netem_cmds("wlan0", 0.0, 0, "egress"), [])
+        self.assertEqual(cli.build_netem_cmds("wlan0", 0.0, 0, "both"), [])
+
+        egress = cli.build_netem_cmds("wlan0", 5.0, 10, "egress")
+        self.assertEqual(
+            egress,
+            [["tc", "qdisc", "replace", "dev", "wlan0", "root", "netem", "delay", "10ms", "loss", "5.0%"]],
+        )
+
+        both = cli.build_netem_cmds("wlan0", 2.0, 0, "both")
+        self.assertEqual(len(both), 6)
+        self.assertEqual(both[0], ["tc", "qdisc", "replace", "dev", "wlan0", "root", "netem", "loss", "2.0%"])
+        self.assertEqual(both[1], ["ip", "link", "add", cli.NETEM_IFB, "type", "ifb"])
+        self.assertIn("matchall", both[4])
+        self.assertEqual(both[5], ["tc", "qdisc", "replace", "dev", cli.NETEM_IFB, "root", "netem", "loss", "2.0%"])
+
+        clear_eg = cli.build_clear_netem_cmds("wlan0", "egress")
+        self.assertEqual(clear_eg, [["tc", "qdisc", "del", "dev", "wlan0", "root"]])
+        clear_both = cli.build_clear_netem_cmds("wlan0", "both")
+        self.assertEqual(len(clear_both), 3)
+        self.assertEqual(clear_both[2], ["ip", "link", "del", cli.NETEM_IFB])
+
+        with self.assertRaises(ValueError):
+            cli.build_netem_cmds("wlan0", 5.0, 0, "ingress")
+
+    def test_measure_profile_loss_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ul_clean = td_path / "ul8.bin"
+            ul_load = td_path / "ul16.bin"
+            ul_small = td_path / "ul2.bin"
+            ul_tiny = td_path / "ul64.bin"
+            ul_clean.write_bytes(b"a" * 8_000_000)
+            ul_load.write_bytes(b"b" * 16_000_000)
+            ul_small.write_bytes(b"c" * 2_000_000)
+            ul_tiny.write_bytes(b"0" * 64)
+
+            dl_sizes_seen = []
+            ul_sizes_seen = []
+
+            def fake_dl(_curl, _proxy, nbytes, _ep, retries=1, max_time=45):
+                dl_sizes_seen.append((nbytes, max_time))
+                if nbytes > 2_000_000:
+                    return {"ok": False, "http_code": "000", "bytes": 0, "ttfb_ms": None, "total_sec": 0.0, "pure_sec": 0.0, "mbps": 0.0}
+                return {"ok": True, "http_code": "200", "bytes": nbytes, "ttfb_ms": 100.0, "total_sec": 10.1, "pure_sec": 10.0, "mbps": 1.6}
+
+            def fake_ul(_curl, _proxy, payload_path, _url, ack_rtt_sec=0.0, retries=1, max_time=50):
+                sz = payload_path.stat().st_size
+                ul_sizes_seen.append((sz, max_time))
+                if sz > 2_000_000:
+                    return {"ok": False, "http_code": "000", "bytes": 0, "pretransfer_ms": None, "ack_rtt_ms": 0.0, "total_sec": 0.0, "raw_sec": 0.0, "pure_sec": 0.0, "mbps": 0.0}
+                return {"ok": True, "http_code": "200", "bytes": sz, "pretransfer_ms": 50.0, "ack_rtt_ms": 50.0, "total_sec": 8.1, "raw_sec": 8.05, "pure_sec": 8.0, "mbps": 2.0}
+
+            with (
+                mock.patch.object(probe, "curl_egress_ip", return_value="198.51.100.1"),
+                mock.patch.object(probe, "curl_ttfb", return_value=100.0),
+                mock.patch.object(probe, "probe_ul_ack_rtt", return_value=0.05),
+                mock.patch.object(probe, "curl_download", side_effect=fake_dl),
+                mock.patch.object(probe, "curl_upload", side_effect=fake_ul),
+                mock.patch.object(probe, "run_loaded_transfer", side_effect=lambda _c, _p, fn: (fn(), [150.0])),
+            ):
+                res = probe.measure_profile(
+                    "curl", "DIRECT_10%", None, 10_000_000, 25_000_000,
+                    ul_clean, ul_load, ul_tiny, ("test", "https://example.com/{nbytes}", False),
+                    "https://example.com/up", None,
+                    fallback_dl_bytes=2_000_000, fallback_ul_path=ul_small, transfer_timeout=30,
+                )
+
+            self.assertEqual(dl_sizes_seen, [(10_000_000, 30), (2_000_000, 90), (2_000_000, 90)])
+            self.assertEqual(ul_sizes_seen, [(8_000_000, 30), (2_000_000, 90), (2_000_000, 90)])
+            self.assertAlmostEqual(res["dl_avg"], 1.6, places=2)
+            self.assertAlmostEqual(res["ul_avg"], 2.0, places=2)
+            self.assertIsNone(res["dl_err"])
+            self.assertIsNone(res["ul_err"])
 
     def test_pick_factor_and_jitter(self):
         self.assertEqual(solver.pick_factor({"loss_pct": 0.0, "jitter_ms": 3.0}, {"loss_pct": 0.0}), (1.15, "clean"))

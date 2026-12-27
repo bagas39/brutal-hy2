@@ -114,14 +114,16 @@ By default the script runs in dry-run mode. Pass `--apply` to update `client/cli
 
 ### Controlled Packet-Loss Sweep (Linux)
 
-To compare **Direct TCP**, **BBR**, and **Brutal** under controlled packet loss via `tc netem` on a Linux host (root required; qdisc is restored in `finally` and on `SIGINT`/`SIGTERM`):
+To compare **Direct TCP**, **BBR**, and **Brutal** under controlled packet loss via `tc netem` on a Linux host (root required; qdisc and temporary `ifb` device are restored in `finally` and on `SIGINT`/`SIGTERM`):
 
 ```bash
 sudo python3 client/tune-bandwidth.py -c client/client-local.yaml \
-  --netem-iface wlan0 --netem-loss 0,5,10 --netem-delay 0 --json netem-report.json
+  --netem-iface wlan0 --netem-dir both --netem-loss 0,2,5,10 --netem-delay 0 \
+  --brutal-up 30 --brutal-down 25 --json netem-report.json
 ```
 
-Pass `--brutal-up <mbps> --brutal-down <mbps>` to hold a fixed Brutal cap across all loss levels, or omit them to read from `client/client-local.yaml`.
+- `--netem-dir egress` (default) applies `netem` only to outbound traffic (`root` qdisc). `--netem-dir both` mirrors inbound traffic through a temporary `hy2_ifb0` interface (`ifb` + `matchall` + `mirred`) so both download and upload experience the configured per-direction loss.
+- Pass `--brutal-up <mbps> --brutal-down <mbps>` to hold a fixed Brutal cap across all loss levels, or omit them to read from `client/client-local.yaml`. Under heavy loss (`> 0%`), transfers that time out or fall below 5-6 Mbps automatically step down to a `2 MB` payload so sub-2 Mbps Direct TCP throughput is still measured rather than timing out.
 
 ### Measured Results (Sample Runs)
 
@@ -148,6 +150,20 @@ Pushing Brutal past ~40 Mbps on that link raised loaded bufferbloat from `+263.0
 | `BRUTAL_45U_25D` | 230 ms | 22.6 | 74 ms | 42.9 | 43 ms |
 
 Both directions converged with two-sided bracketing (`dl_bracketed=True`, `ul_bracketed=True`), reducing upload bufferbloat from `520 ms` (BBR) to `43 ms` while lifting upload throughput above both Direct TCP and BBR on that scan.
+
+**3. Controlled bidirectional packet-loss sweep (`tc netem`)** (Linux Wi-Fi host, `--netem-dir both` via temporary `ifb`, `--netem-delay 0`, regional Ookla HTTPS target via VPS, fixed Brutal cap `30U / 25D` calibrated at `0%` loss):
+
+| Loss (per dir) | Direct TCP DL / UL | Direct Bloat (DL / UL) | Hysteria2 BBR DL / UL | BBR Bloat (DL / UL) | Hysteria2 Brutal DL / UL | Brutal Bloat (DL / UL) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0%` | 11.3 / 14.6 Mbps | 98 / 150 ms | 18.2 / 50.7 Mbps | 287 / 480 ms | 23.8 / 29.3 Mbps | 89 / 26 ms |
+| `2%` | 3.8 / 4.3 Mbps | 13 / 14 ms | 31.5 / 50.8 Mbps | 176 / 192 ms | 22.7 / 26.4 Mbps | 66 / 23 ms |
+| `5%` | 1.4 / 5.4 Mbps | 5 / 48 ms | 30.3 / 48.5 Mbps | 286 / 413 ms | 23.7 / 29.0 Mbps | 125 / 126 ms |
+| `10%` | 0.5 / 0.7 Mbps | 259 / 117 ms | 27.9 / 45.6 Mbps | 305 / 222 ms | 23.2 / 28.7 Mbps | 186 / 141 ms |
+
+- Direct TCP (CUBIC) collapsed steeply under bidirectional random loss, falling to `0.5 / 0.7 Mbps` at `10%` loss (measured with the `2 MB` fallback payload on `2%` DL and `5%-10%` DL/UL).
+- Hysteria2 BBR (`tx=0`) resisted random loss up to `10%` (`27.9 / 45.6 Mbps`), with higher loaded bufferbloat (`176-480 ms`).
+- Hysteria2 Brutal (`30U / 25D`) held nearly flat goodput from `0%` to `10%` loss (`23.8 -> 23.2 Mbps` DL, `29.3 -> 28.7 Mbps` UL) while keeping loaded bufferbloat consistently lower than BBR (`66-186 ms` DL, `23-141 ms` UL).
+- Limitations: live residential Wi-Fi capacity fluctuated downward temporarily during the `0%` Direct and BBR DL probes before recovering near `31 / 50 Mbps` at `2%-10%` (allowing uncapped BBR to exceed the fixed `30U / 25D` Brutal cap), and `tc netem loss` models independent random packet loss (closest to wireless RF interference) rather than queue-driven congestion drops.
 
 ## Testing
 

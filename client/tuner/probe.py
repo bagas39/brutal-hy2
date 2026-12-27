@@ -161,13 +161,14 @@ def curl_download(
     nbytes: int,
     endpoint: tuple[str, str, bool],
     retries: int = 1,
+    max_time: int = 45,
 ) -> dict:
     _, tpl, use_range = endpoint
     last_code = "000"
     for attempt in range(retries + 1):
         url = tpl.format(nbytes=nbytes, nocache=uuid.uuid4().hex)
         cmd = [
-            curl, "-s", "-L", "-o", DEVNULL, "--max-time", "45",
+            curl, "-s", "-L", "-o", DEVNULL, "--max-time", str(max_time),
             "-w", "%{http_code} %{size_download} %{time_starttransfer} %{time_total}",
         ]
         if use_range:
@@ -238,12 +239,13 @@ def curl_upload(
     ul_tpl: str,
     ack_rtt_sec: float = 0.0,
     retries: int = 1,
+    max_time: int = 50,
 ) -> dict:
     last_code = "000"
     for attempt in range(retries + 1):
         url = ul_tpl.format(nocache=uuid.uuid4().hex)
         cmd = [
-            curl, "-s", "-o", DEVNULL, "--max-time", "50",
+            curl, "-s", "-o", DEVNULL, "--max-time", str(max_time),
             "-X", "POST", "--data-binary", f"@{payload_path}",
             "-H", "Content-Type: application/octet-stream",
             "-H", "Expect:",
@@ -445,6 +447,9 @@ def measure_profile(
     ul_url: str,
     tx_bps: int | None,
     first_dl: dict | None = None,
+    fallback_dl_bytes: int | None = None,
+    fallback_ul_path: Path | None = None,
+    transfer_timeout: int | None = None,
 ) -> dict:
     egress = curl_egress_ip(curl, proxy)
 
@@ -456,20 +461,77 @@ def measure_profile(
     # measure upload ack rtt
     ul_ack_sec = probe_ul_ack_rtt(curl, proxy, ul_url, ul_tiny_path, count=3)
 
+    dl_max_t = transfer_timeout or 45
+    ul_max_t = transfer_timeout or 50
+    dl_retries = 0 if fallback_dl_bytes else 1
+    ul_retries = 0 if fallback_ul_path else 1
+
     # uncontended then loaded download
-    dl1 = first_dl if first_dl is not None else curl_download(curl, proxy, dl_bytes, dl_ep)
-    dl2, dl_loaded = run_loaded_transfer(
-        curl, proxy, lambda: curl_download(curl, proxy, dl_load_bytes, dl_ep)
+    dl1 = first_dl if first_dl is not None else curl_download(
+        curl, proxy, dl_bytes, dl_ep, retries=dl_retries, max_time=dl_max_t
     )
+    dl_use_fb = False
+    if not dl1["ok"] and dl1["http_code"] in ("000", "200", "206") and fallback_dl_bytes and fallback_dl_bytes < dl_bytes:
+        # small fallback payload
+        dl1 = curl_download(curl, proxy, fallback_dl_bytes, dl_ep, retries=0, max_time=90)
+        dl_use_fb = True
+
+    dl2_bytes = dl_load_bytes
+    dl2_timeout = max(dl_max_t, 50)
+    if fallback_dl_bytes and (dl_use_fb or (dl1["ok"] and dl1["mbps"] < 6.0)):
+        dl2_bytes = fallback_dl_bytes
+        dl2_timeout = 90
+    dl2, dl_loaded = run_loaded_transfer(
+        curl, proxy, lambda: curl_download(curl, proxy, dl2_bytes, dl_ep, retries=dl_retries, max_time=dl2_timeout)
+    )
+    if not dl2["ok"] and dl2["http_code"] in ("000", "200", "206") and fallback_dl_bytes and dl2_bytes > fallback_dl_bytes:
+        dl2, dl_loaded = run_loaded_transfer(
+            curl, proxy, lambda: curl_download(curl, proxy, fallback_dl_bytes, dl_ep, retries=0, max_time=90)
+        )
     dl_avg = byte_weighted_mbps([dl1, dl2])
     dl_loaded_med = statistics.median(dl_loaded) if dl_loaded else None
     dl_bloat = max(0.0, dl_loaded_med - idle_min_ms) if (dl_loaded_med is not None and idle_min_ms is not None) else None
 
     # uncontended then loaded upload
-    ul1 = curl_upload(curl, proxy, ul_clean_path, ul_url, ack_rtt_sec=ul_ack_sec)
-    ul2, ul_loaded = run_loaded_transfer(
-        curl, proxy, lambda: curl_upload(curl, proxy, ul_load_path, ul_url, ack_rtt_sec=ul_ack_sec)
+    ul1 = curl_upload(
+        curl, proxy, ul_clean_path, ul_url, ack_rtt_sec=ul_ack_sec, retries=ul_retries, max_time=ul_max_t
     )
+    ul_use_fb = False
+    if (
+        not ul1["ok"]
+        and ul1["http_code"] == "000"
+        and fallback_ul_path is not None
+        and fallback_ul_path.stat().st_size < ul_clean_path.stat().st_size
+    ):
+        # small fallback payload
+        ul1 = curl_upload(curl, proxy, fallback_ul_path, ul_url, ack_rtt_sec=ul_ack_sec, retries=0, max_time=90)
+        ul_use_fb = True
+
+    ul2_path = ul_load_path
+    ul2_timeout = max(ul_max_t, 50)
+    if fallback_ul_path is not None and (ul_use_fb or (ul1["ok"] and ul1["mbps"] < 5.0)):
+        ul2_path = fallback_ul_path
+        ul2_timeout = 90
+    ul2, ul_loaded = run_loaded_transfer(
+        curl,
+        proxy,
+        lambda: curl_upload(
+            curl, proxy, ul2_path, ul_url, ack_rtt_sec=ul_ack_sec, retries=ul_retries, max_time=ul2_timeout
+        ),
+    )
+    if (
+        not ul2["ok"]
+        and ul2["http_code"] == "000"
+        and fallback_ul_path is not None
+        and ul2_path != fallback_ul_path
+    ):
+        ul2, ul_loaded = run_loaded_transfer(
+            curl,
+            proxy,
+            lambda: curl_upload(
+                curl, proxy, fallback_ul_path, ul_url, ack_rtt_sec=ul_ack_sec, retries=0, max_time=90
+            ),
+        )
     ul_avg = byte_weighted_mbps([ul1, ul2])
     ul_loaded_med = statistics.median(ul_loaded) if ul_loaded else None
     ul_bloat = max(0.0, ul_loaded_med - idle_min_ms) if (ul_loaded_med is not None and idle_min_ms is not None) else None

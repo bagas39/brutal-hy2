@@ -49,22 +49,78 @@ def print_row(r: dict) -> None:
     )
 
 
-def apply_netem(iface: str, loss_pct: float, delay_ms: int = 0) -> None:
-    if loss_pct <= 0 and delay_ms <= 0:
-        clear_netem(iface)
-        return
-    cmd = ["tc", "qdisc", "replace", "dev", iface, "root", "netem"]
+NETEM_IFB = "hy2_ifb0"
+LOSS_FALLBACK_BYTES = 2_000_000
+
+
+def build_netem_args(loss_pct: float, delay_ms: int = 0) -> list[str]:
+    args: list[str] = []
     if delay_ms > 0:
-        cmd += ["delay", f"{delay_ms}ms"]
+        args += ["delay", f"{delay_ms}ms"]
     if loss_pct > 0:
-        cmd += ["loss", f"{loss_pct}%"]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"tc netem failed on {iface}: {proc.stderr.strip()}")
+        args += ["loss", f"{loss_pct}%"]
+    return args
 
 
-def clear_netem(iface: str) -> None:
-    subprocess.run(["tc", "qdisc", "del", "dev", iface, "root"], capture_output=True, text=True)
+def build_clear_netem_cmds(iface: str, direction: str = "both") -> list[list[str]]:
+    cmds = [["tc", "qdisc", "del", "dev", iface, "root"]]
+    if direction == "both":
+        cmds += [
+            ["tc", "qdisc", "del", "dev", iface, "ingress"],
+            ["ip", "link", "del", NETEM_IFB],
+        ]
+    return cmds
+
+
+def build_netem_cmds(
+    iface: str,
+    loss_pct: float,
+    delay_ms: int = 0,
+    direction: str = "egress",
+) -> list[list[str]]:
+    if direction not in ("egress", "both"):
+        raise ValueError(f"unsupported netem direction: {direction}")
+    netem_args = build_netem_args(loss_pct, delay_ms)
+    if not netem_args:
+        return []
+
+    cmds = [["tc", "qdisc", "replace", "dev", iface, "root", "netem", *netem_args]]
+    if direction == "both":
+        cmds += [
+            ["ip", "link", "add", NETEM_IFB, "type", "ifb"],
+            ["ip", "link", "set", "dev", NETEM_IFB, "up"],
+            ["tc", "qdisc", "add", "dev", iface, "handle", "ffff:", "ingress"],
+            [
+                "tc", "filter", "add", "dev", iface, "parent", "ffff:",
+                "protocol", "all", "matchall",
+                "action", "mirred", "egress", "redirect", "dev", NETEM_IFB,
+            ],
+            ["tc", "qdisc", "replace", "dev", NETEM_IFB, "root", "netem", *netem_args],
+        ]
+    return cmds
+
+
+def apply_netem(iface: str, loss_pct: float, delay_ms: int = 0, direction: str = "egress") -> None:
+    clear_netem(iface, direction)
+    cmds = build_netem_cmds(iface, loss_pct, delay_ms, direction)
+    if not cmds:
+        return
+    if direction == "both" and shutil.which("modprobe"):
+        # avoid default ifb0
+        subprocess.run(["modprobe", "ifb", "numifbs=0"], capture_output=True, text=True)
+    try:
+        for cmd in cmds:
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"tc netem failed on {iface}: {proc.stderr.strip()}")
+    except Exception:
+        clear_netem(iface, direction)
+        raise
+
+
+def clear_netem(iface: str, direction: str = "both") -> None:
+    for cmd in build_clear_netem_cmds(iface, direction):
+        subprocess.run(cmd, capture_output=True, text=True)
 
 
 def parse_loss_list(raw: str) -> list[float]:
@@ -98,7 +154,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dl-url", default=None, help="Optional custom download URL")
     ap.add_argument("--ul-url", default=None, help="Optional custom upload URL")
     ap.add_argument("--netem-iface", default=None, help="Linux interface for synthetic packet-loss sweep (requires root)")
-    ap.add_argument("--netem-loss", default=None, help="Comma-separated loss percentages for netem sweep (e.g. 0,5,10)")
+    ap.add_argument("--netem-loss", default=None, help="Comma-separated loss percentages for netem sweep (e.g. 0,2,5,10)")
+    ap.add_argument("--netem-dir", choices=("egress", "both"), default="egress", help="Netem loss direction: egress only or both via temporary ifb")
     ap.add_argument("--netem-delay", type=int, default=0, help="Optional synthetic delay in ms for netem sweep")
     ap.add_argument("--brutal-up", type=int, default=None, help="Fixed Brutal up Mbps for netem sweep")
     ap.add_argument("--brutal-down", type=int, default=None, help="Fixed Brutal down Mbps for netem sweep")
@@ -117,6 +174,10 @@ def validate_netem_args(args: argparse.Namespace) -> list[float] | None:
         raise ValueError("netem sweep requires root (sudo)")
     if not shutil.which("tc"):
         raise ValueError("tc (iproute2) not found in PATH")
+    if args.netem_dir == "both" and not shutil.which("ip"):
+        raise ValueError("ip (iproute2) not found in PATH")
+    if args.netem_delay < 0:
+        raise ValueError("--netem-delay must be >= 0")
     if not Path(f"/sys/class/net/{args.netem_iface}").exists():
         raise ValueError(f"interface not found: {args.netem_iface}")
     return parse_loss_list(args.netem_loss)
@@ -151,18 +212,25 @@ def run_netem_sweep(
 ) -> int:
     b_up = args.brutal_up or cfg["bw_up"] or 50
     b_down = args.brutal_down or cfg["bw_down"] or 50
+    ul_small_path = tmp_dir / "ul_small.bin"
+    ul_small_path.write_bytes(os.urandom(LOSS_FALLBACK_BYTES))
     sweep_rows = []
 
     for loss in netem_losses:
-        print(f"\nnetem {args.netem_iface}: loss={loss:.1f}% delay={args.netem_delay}ms", flush=True)
-        apply_netem(args.netem_iface, loss, args.netem_delay)
+        print(f"\nnetem {args.netem_iface} ({args.netem_dir}): loss={loss:.1f}% delay={args.netem_delay}ms", flush=True)
+        apply_netem(args.netem_iface, loss, args.netem_delay, args.netem_dir)
         time.sleep(0.4)
+
+        fb_dl = LOSS_FALLBACK_BYTES if loss > 0 else None
+        fb_ul = ul_small_path if loss > 0 else None
+        loss_timeout = 30 if loss > 0 else None
 
         row_direct = None
         if not args.no_direct:
             row_direct = measure_profile(
                 curl, f"DIRECT_{loss:g}%", None, dl_bytes, dl_load_bytes,
                 ul_clean_path, ul_load_path, ul_tiny_path, dl_ep, ul_url, None,
+                fallback_dl_bytes=fb_dl, fallback_ul_path=fb_ul, transfer_timeout=loss_timeout,
             )
             print_row(row_direct)
 
@@ -172,6 +240,7 @@ def run_netem_sweep(
             row_bbr = measure_profile(
                 curl, f"BBR_{loss:g}%", px_bbr, dl_bytes, dl_load_bytes,
                 ul_clean_path, ul_load_path, ul_tiny_path, dl_ep, ul_url, tx_bbr,
+                fallback_dl_bytes=fb_dl, fallback_ul_path=fb_ul, transfer_timeout=loss_timeout,
             )
             print_row(row_bbr)
         finally:
@@ -184,6 +253,7 @@ def run_netem_sweep(
             row_bru = measure_profile(
                 curl, f"BRUTAL_{loss:g}%", px_bru, dl_bytes, dl_load_bytes,
                 ul_clean_path, ul_load_path, ul_tiny_path, dl_ep, ul_url, tx_bru,
+                fallback_dl_bytes=fb_dl, fallback_ul_path=fb_ul, transfer_timeout=loss_timeout,
             )
             print_row(row_bru)
         finally:
@@ -192,6 +262,7 @@ def run_netem_sweep(
 
         sweep_rows.append({
             "loss_pct": loss,
+            "direction": args.netem_dir,
             "delay_ms": args.netem_delay,
             "brutal_cap": {"up_mbps": b_up, "down_mbps": b_down},
             "direct": row_direct,
@@ -199,7 +270,7 @@ def run_netem_sweep(
             "brutal": row_bru,
         })
 
-    clear_netem(args.netem_iface)
+    clear_netem(args.netem_iface, args.netem_dir)
     print("\n| Loss % | Direct DL/UL (Mbps) | BBR DL/UL (Mbps) | Brutal DL/UL (Mbps) |", flush=True)
     print("| --- | --- | --- | --- |", flush=True)
     for sr in sweep_rows:
@@ -213,6 +284,7 @@ def run_netem_sweep(
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "mode": "netem_sweep",
             "iface": args.netem_iface,
+            "direction": args.netem_dir,
             "speedtest_server": dl_ep[0],
             "brutal_cap": {"up_mbps": b_up, "down_mbps": b_down},
             "probes": {"isp": isp, "server_tcp443": srv},
@@ -467,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
     # restore netem on signal
     def handle_sig(signum, _frame):
         if netem_active_iface:
-            clear_netem(netem_active_iface)
+            clear_netem(netem_active_iface, args.netem_dir)
         for p in active_procs:
             stop_proc(p)
         raise SystemExit(128 + signum)
@@ -557,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     finally:
         if netem_active_iface:
-            clear_netem(netem_active_iface)
+            clear_netem(netem_active_iface, args.netem_dir)
         for p in active_procs:
             stop_proc(p)
         shutil.rmtree(tmp_dir, ignore_errors=True)
